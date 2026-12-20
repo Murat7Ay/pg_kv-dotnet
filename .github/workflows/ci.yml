@@ -22,7 +22,7 @@ jobs:
       matrix:
         pg: [15, 16, 17, 18]
     env:
-      PGKV_TEST_IMAGE: ghcr.io/murat7ay/pg_kv:0.1.0-pg${{ matrix.pg }}
+      PGKV_TEST_IMAGE: ghcr.io/murat7ay/pg_kv:1.0.0-pg${{ matrix.pg }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
