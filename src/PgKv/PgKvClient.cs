@@ -1,11 +1,13 @@
+using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
 namespace PgKv;
 
 /// <summary>
-/// Typed access to the pg_kv extension (the <c>kv.*</c> SQL functions): strings and
-/// counters with TTL, token-bucket rate limiting and sorted sets.
+/// Typed access to the pg_kv extension (the <c>kv.*</c> SQL functions): strings, JSON and
+/// binary values, counters with TTL, conditional writes, locks, token-bucket rate limiting,
+/// sorted sets, hashes and sets.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -177,6 +179,181 @@ public sealed class PgKvClient : IAsyncDisposable, IDisposable
     /// <summary>Number of members (0 when the key does not exist).</summary>
     public Task<long> SortedSetLengthAsync(string key, CancellationToken cancellationToken = default)
         => ScalarAsync<long>("SELECT kv.zcard($1)", cancellationToken, Key(key));
+
+    // ------------------------------------------------- conditional writes (NX / XX)
+
+    /// <summary>
+    /// Redis <c>SET NX</c>: stores <paramref name="value"/> only when no live key of any kind exists.
+    /// Returns whether it was stored.
+    /// </summary>
+    public Task<bool> SetIfNotExistsAsync(string key, string value, TimeSpan? ttl = null, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.set_nx($1, $2, $3)", cancellationToken, Key(key), Text(value), Interval(ttl));
+
+    /// <summary>
+    /// Redis <c>SET XX</c>: stores <paramref name="value"/> only when a live key of any kind exists
+    /// (it is replaced by the string). Returns whether it was stored. Raises
+    /// <see cref="PgKvLockedException"/> when the key holds a live lock.
+    /// </summary>
+    public Task<bool> SetIfExistsAsync(string key, string value, TimeSpan? ttl = null, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.set_xx($1, $2, $3)", cancellationToken, Key(key), Text(value), Interval(ttl));
+
+    // ------------------------------------------------------------- JSON and bytes
+
+    /// <summary>
+    /// Stores <paramref name="value"/> serialized with System.Text.Json as a jsonb value, replacing any
+    /// previous value and TTL. Read it with <see cref="GetJsonAsync{T}"/>; <see cref="GetAsync"/> raises
+    /// <see cref="PgKvWrongTypeException"/> on it.
+    /// </summary>
+    public Task SetJsonAsync<T>(
+        string key, T value, TimeSpan? ttl = null, JsonSerializerOptions? options = null, CancellationToken cancellationToken = default)
+        => ExecuteAsync(
+            "SELECT kv.set_jsonb($1, $2, $3)", cancellationToken, Key(key),
+            new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = JsonSerializer.Serialize(value, options) },
+            Interval(ttl));
+
+    /// <summary>
+    /// Reads a value stored by <see cref="SetJsonAsync{T}"/>; <see langword="default"/> when the key is
+    /// missing or expired. JSON <c>null</c> also yields <see langword="default"/>; use
+    /// <see cref="ExistsAsync"/> to tell them apart.
+    /// </summary>
+    public async Task<T?> GetJsonAsync<T>(string key, JsonSerializerOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var json = await ScalarAsync<string?>("SELECT kv.get_jsonb($1)", cancellationToken, Key(key)).ConfigureAwait(false);
+        return json is null ? default : JsonSerializer.Deserialize<T>(json, options);
+    }
+
+    /// <summary>Stores binary data unchanged, replacing any previous value and TTL.</summary>
+    public Task SetBytesAsync(string key, ReadOnlyMemory<byte> value, TimeSpan? ttl = null, CancellationToken cancellationToken = default)
+        => ExecuteAsync(
+            "SELECT kv.set_bytea($1, $2, $3)", cancellationToken, Key(key),
+            new NpgsqlParameter<byte[]> { NpgsqlDbType = NpgsqlDbType.Bytea, TypedValue = value.ToArray() },
+            Interval(ttl));
+
+    /// <summary>The bytes stored by <see cref="SetBytesAsync"/>, or <see langword="null"/> when the key is missing or expired.</summary>
+    public Task<byte[]?> GetBytesAsync(string key, CancellationToken cancellationToken = default)
+        => ScalarAsync<byte[]?>("SELECT kv.get_bytea($1)", cancellationToken, Key(key));
+
+    // -------------------------------------------------------------------- locks
+
+    /// <summary>
+    /// Takes the lock <paramref name="key"/> for <paramref name="token"/> if no live key exists. The lock
+    /// expires after <paramref name="ttl"/> unless extended. Returns whether it was acquired. Prefer
+    /// <see cref="AcquireLockAsync"/>, which generates the token and releases the lock on dispose.
+    /// </summary>
+    /// <remarks>Locks give mutual exclusion, not fencing, and are lost on restart or failover.</remarks>
+    public Task<bool> TryLockAsync(string key, string token, TimeSpan ttl, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.lock($1, $2, $3)", cancellationToken, Key(key), Text(token), Interval(ttl));
+
+    /// <summary>Releases the lock if <paramref name="token"/> holds it. Returns whether it was released.</summary>
+    public Task<bool> UnlockAsync(string key, string token, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.unlock($1, $2)", cancellationToken, Key(key), Text(token));
+
+    /// <summary>Resets the lock's expiry to <paramref name="ttl"/> from now if <paramref name="token"/> holds it. An expired lock cannot be extended.</summary>
+    public Task<bool> ExtendLockAsync(string key, string token, TimeSpan ttl, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.extend($1, $2, $3)", cancellationToken, Key(key), Text(token), Interval(ttl));
+
+    /// <summary>
+    /// Removes a live lock whatever its token (break-glass). Needs the extension owner's privileges.
+    /// Returns whether a live lock was removed.
+    /// </summary>
+    public Task<bool> ForceUnlockAsync(string key, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.force_unlock($1)", cancellationToken, Key(key));
+
+    /// <summary>
+    /// Takes the lock with a freshly generated token. Returns a handle that releases the lock when
+    /// disposed, or <see langword="null"/> when someone else holds it.
+    /// </summary>
+    public async Task<PgKvLock?> AcquireLockAsync(string key, TimeSpan ttl, CancellationToken cancellationToken = default)
+    {
+        var token = Guid.NewGuid().ToString("N");
+        return await TryLockAsync(key, token, ttl, cancellationToken).ConfigureAwait(false)
+            ? new PgKvLock(this, key, token)
+            : null;
+    }
+
+    // ------------------------------------------------------------------- hashes
+
+    /// <summary>Sets <paramref name="field"/>; returns whether the field is new.</summary>
+    public Task<bool> HashSetAsync(string key, string field, string value, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.hset($1, $2, $3)", cancellationToken, Key(key), Text(field), Text(value));
+
+    /// <summary>The field's value, or <see langword="null"/> when the hash or field does not exist.</summary>
+    public Task<string?> HashGetAsync(string key, string field, CancellationToken cancellationToken = default)
+        => ScalarAsync<string?>("SELECT kv.hget($1, $2)", cancellationToken, Key(key), Text(field));
+
+    /// <summary>Removes the field (an emptied hash is deleted). Returns whether it existed.</summary>
+    public Task<bool> HashDeleteAsync(string key, string field, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.hdel($1, $2)", cancellationToken, Key(key), Text(field));
+
+    /// <summary>All fields and values, in the order the fields were added.</summary>
+    public async Task<IReadOnlyList<HashEntry>> HashGetAllAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await using var command = Command("SELECT field, value FROM kv.hgetall($1)", Key(key));
+        try
+        {
+            var entries = new List<HashEntry>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                entries.Add(new HashEntry(reader.GetString(0), reader.GetString(1)));
+            }
+            return entries;
+        }
+        catch (PostgresException e) when (PgKvException.Translate(e) is { } translated)
+        {
+            throw translated;
+        }
+    }
+
+    /// <summary>Adds <paramref name="delta"/> to an integer field (a missing field starts at 0) and returns the result.</summary>
+    public Task<long> HashIncrementAsync(string key, string field, long delta = 1, CancellationToken cancellationToken = default)
+        => ScalarAsync<long>("SELECT kv.hincrby($1, $2, $3)", cancellationToken, Key(key), Text(field), new NpgsqlParameter<long> { TypedValue = delta });
+
+    /// <summary>Number of fields (0 when the key does not exist).</summary>
+    public Task<long> HashLengthAsync(string key, CancellationToken cancellationToken = default)
+        => ScalarAsync<long>("SELECT kv.hlen($1)", cancellationToken, Key(key));
+
+    /// <summary>Whether the hash has the field.</summary>
+    public Task<bool> HashExistsAsync(string key, string field, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.hexists($1, $2)", cancellationToken, Key(key), Text(field));
+
+    // --------------------------------------------------------------------- sets
+
+    /// <summary>Adds <paramref name="member"/>; returns whether it is new.</summary>
+    public Task<bool> SetAddAsync(string key, string member, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.sadd($1, $2)", cancellationToken, Key(key), Text(member));
+
+    /// <summary>Removes <paramref name="member"/> (an emptied set is deleted). Returns whether it was there.</summary>
+    public Task<bool> SetRemoveAsync(string key, string member, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.srem($1, $2)", cancellationToken, Key(key), Text(member));
+
+    /// <summary>Whether <paramref name="member"/> is in the set.</summary>
+    public Task<bool> SetContainsAsync(string key, string member, CancellationToken cancellationToken = default)
+        => ScalarAsync<bool>("SELECT kv.sismember($1, $2)", cancellationToken, Key(key), Text(member));
+
+    /// <summary>All members, in the order they were added.</summary>
+    public async Task<IReadOnlyList<string>> SetMembersAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await using var command = Command("SELECT m FROM kv.smembers($1) AS m", Key(key));
+        try
+        {
+            var members = new List<string>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(reader.GetString(0));
+            }
+            return members;
+        }
+        catch (PostgresException e) when (PgKvException.Translate(e) is { } translated)
+        {
+            throw translated;
+        }
+    }
+
+    /// <summary>Number of members (0 when the key does not exist).</summary>
+    public Task<long> SetLengthAsync(string key, CancellationToken cancellationToken = default)
+        => ScalarAsync<long>("SELECT kv.scard($1)", cancellationToken, Key(key));
 
     // ------------------------------------------------------------------ plumbing
 

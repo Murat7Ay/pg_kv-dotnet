@@ -18,7 +18,7 @@ jobs:
       contents: write   # GitHub release
       id-token: write   # OIDC token for nuget.org
     env:
-      PGKV_TEST_IMAGE: ghcr.io/murat7ay/pg_kv:0.1.0-pg18
+      PGKV_TEST_IMAGE: ghcr.io/murat7ay/pg_kv:1.0.0-pg18
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6

@@ -22,6 +22,7 @@ public class PgKvException : Exception
     internal static PgKvException? Translate(PostgresException e) => e.SqlState switch
     {
         PostgresErrorCodes.WrongObjectType => new PgKvWrongTypeException(e),
+        PostgresErrorCodes.ObjectInUse => new PgKvLockedException(e),
         PostgresErrorCodes.ProgramLimitExceeded => new PgKvLimitExceededException(e),
         PostgresErrorCodes.ObjectNotInPrerequisiteState => new PgKvNotAvailableException(e.MessageText, e),
         PostgresErrorCodes.InvalidSchemaName or PostgresErrorCodes.UndefinedFunction
@@ -54,3 +55,9 @@ public sealed class PgKvLimitExceededException(PostgresException inner) : PgKvEx
 /// not preloaded, or sorted sets are disabled (SQLSTATE <c>55000</c>, <c>3F000</c> or <c>42883</c>).
 /// </summary>
 public sealed class PgKvNotAvailableException(string message, PostgresException inner) : PgKvException(message, inner);
+
+/// <summary>
+/// The key holds a live lock, which only <c>unlock</c>/<c>extend</c> with its token (or
+/// <c>force_unlock</c>) can change (SQLSTATE <c>55006</c>).
+/// </summary>
+public sealed class PgKvLockedException(PostgresException inner) : PgKvException(inner.MessageText, inner);

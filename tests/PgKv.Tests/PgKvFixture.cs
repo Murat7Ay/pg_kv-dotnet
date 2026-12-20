@@ -11,7 +11,7 @@ namespace PgKv.Tests;
 public sealed class PgKvFixture : IAsyncLifetime
 {
     public static string Image { get; } =
-        Environment.GetEnvironmentVariable("PGKV_TEST_IMAGE") ?? "ghcr.io/murat7ay/pg_kv:0.1.0-pg18";
+        Environment.GetEnvironmentVariable("PGKV_TEST_IMAGE") ?? "ghcr.io/murat7ay/pg_kv:1.0.0-pg18";
 
     private readonly PostgreSqlContainer _container = new PostgreSqlBuilder(Image).Build();
 

@@ -71,6 +71,37 @@ var top10 = await kv.SortedSetRangeAsync("leaderboard", 0, 9, descending: true);
 
 Method names follow StackExchange.Redis where it makes sense: `SortedSetAddAsync`, `SortedSetRangeAsync` and so on.
 
+### pg_kv 1.0 features
+
+```csharp
+// JSON (System.Text.Json) and binary values; each is its own kind, so read them back with the matching method
+await kv.SetJsonAsync("cfg", new Config("svc", 3), TimeSpan.FromHours(1));
+Config? cfg = await kv.GetJsonAsync<Config>("cfg");
+await kv.SetBytesAsync("img:1", pngBytes);
+byte[]? png = await kv.GetBytesAsync("img:1");
+
+// SET NX / SET XX
+bool first = await kv.SetIfNotExistsAsync("once:42", "1", TimeSpan.FromMinutes(5));
+bool updated = await kv.SetIfExistsAsync("session:42", json);
+
+// Distributed lock with an owner token; disposing releases it
+await using var job = await kv.AcquireLockAsync("job:nightly", ttl: TimeSpan.FromMinutes(1));
+if (job is not null)
+{
+    await job.ExtendAsync(TimeSpan.FromMinutes(1)); // while the work runs
+}
+// or, with your own token: TryLockAsync / UnlockAsync / ExtendLockAsync
+
+// Hashes and sets
+await kv.HashSetAsync("user:42", "name", "Ada");
+long logins = await kv.HashIncrementAsync("user:42", "logins");
+IReadOnlyList<HashEntry> all = await kv.HashGetAllAsync("user:42");
+await kv.SetAddAsync("online", "user:42");
+bool here = await kv.SetContainsAsync("online", "user:42");
+```
+
+Locks are mutual exclusion without fencing and are lost on restart or failover. Hash fields and set members come from fixed pools sized by the server (`pg_kv.max_hash_fields`, `pg_kv.max_set_members`); a full pool raises `PgKvLimitExceededException`. A key holding a live lock cannot be overwritten, deleted or expired: those calls raise `PgKvLockedException`. `ForceUnlockAsync` needs the extension owner's privileges.
+
 ### Errors
 
 pg_kv reports errors with SQLSTATE codes. The client turns them into exceptions you can catch:
@@ -78,7 +109,8 @@ pg_kv reports errors with SQLSTATE codes. The client turns them into exceptions 
 | Exception | SQLSTATE | When |
 |---|---|---|
 | `PgKvWrongTypeException` | `42809` | the key holds another kind of value (WRONGTYPE) |
-| `PgKvLimitExceededException` | `54000` | key, value or member too large; sorted-set pool full |
+| `PgKvLimitExceededException` | `54000` | key, value or member too large; sorted-set, hash or set pool full |
+| `PgKvLockedException` | `55006` | the key holds a live lock (`set`, `set_xx`, `del`, `expire`) |
 | `PgKvNotAvailableException` | `55000`, `3F000`, `42883` | extension not installed or not preloaded |
 | `PgKvException` | `22023`, `22P02`, `22003`, `42501` | bad argument, `incr` on a non-integer, overflow, missing `USAGE` on schema `kv` |
 
@@ -105,8 +137,8 @@ Other database errors, such as connection failures, stay `NpgsqlException`s.
 ## Development
 
 ```bash
-dotnet test PgKv.slnx   # starts ghcr.io/murat7ay/pg_kv:0.1.0-pg18 with Testcontainers (needs Docker)
-PGKV_TEST_IMAGE=ghcr.io/murat7ay/pg_kv:0.1.0-pg15 dotnet test PgKv.slnx
+dotnet test PgKv.slnx   # starts ghcr.io/murat7ay/pg_kv:1.0.0-pg18 with Testcontainers (needs Docker)
+PGKV_TEST_IMAGE=ghcr.io/murat7ay/pg_kv:1.0.0-pg15 dotnet test PgKv.slnx
 ```
 
 A sample API (rate limiting, cache-aside, leaderboard) is in `samples/RateLimitApi`.

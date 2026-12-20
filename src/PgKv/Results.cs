@@ -12,3 +12,8 @@ public readonly record struct RateLimitResult(bool Allowed, int Remaining, TimeS
 /// <param name="Member">The member.</param>
 /// <param name="Score">The member's score.</param>
 public readonly record struct SortedSetEntry(long Rank, string Member, double Score);
+
+/// <summary>A hash field with its value.</summary>
+/// <param name="Field">The field name.</param>
+/// <param name="Value">The field's value.</param>
+public readonly record struct HashEntry(string Field, string Value);
